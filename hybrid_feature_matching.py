@@ -36,6 +36,10 @@ DENSE_MIN_VALID_FRACTION = 0.95
 # response lobe, while capping its radius so a small search area still retains
 # enough sidelobe samples for a meaningful PSR.
 DENSE_PSR_EXCLUSION_FRACTION = 0.25
+# Reject the dense peak when the best score outside its main lobe is this
+# close to it. On repetitive crop rows a second, almost equal peak means the
+# translation is ambiguous even if PSR looks fine. 1.0 disables the check.
+DENSE_MAX_SECOND_PEAK_RATIO = 0.92
 
 RANSAC_THRESHOLD_PX = 4.0
 MIN_INLIERS = 10
@@ -71,6 +75,7 @@ class DenseResult:
     accepted: bool
     rejection_reason: str
     peak_valid_fraction: float = 0.0
+    second_peak_ratio: float = 0.0
 
 
 @dataclass
@@ -397,6 +402,16 @@ def dense_translation_registration_strict(
         if finite.size >= 2
         else 0.0
     )
+    # Height of the strongest rival above the sidelobe floor, relative to the
+    # main peak's height above that floor. TM_CCORR_NORMED is not
+    # mean-subtracted, so a raw second/peak ratio sits near 1 everywhere.
+    if finite.size >= 2 and peak_score > finite.mean():
+        floor = float(finite.mean())
+        second_peak_ratio = float(
+            (finite.max() - floor) / (peak_score - floor)
+        )
+    else:
+        second_peak_ratio = 1.0 if finite.size else 0.0
 
     failures = []
     if peak_score < DENSE_MIN_SCORE:
@@ -405,6 +420,11 @@ def dense_translation_registration_strict(
         failures.append(f"PSR {psr:.2f} < {DENSE_MIN_PSR}")
     if peak_valid_fraction < DENSE_MIN_VALID_FRACTION:
         failures.append(f"valid fraction {peak_valid_fraction:.3f}")
+    if second_peak_ratio > DENSE_MAX_SECOND_PEAK_RATIO:
+        failures.append(
+            f"second peak {second_peak_ratio:.2f} > "
+            f"{DENSE_MAX_SECOND_PEAK_RATIO}"
+        )
 
     return DenseResult(
         score=float(peak_score),
@@ -414,6 +434,7 @@ def dense_translation_registration_strict(
         accepted=not failures,
         rejection_reason=", ".join(failures),
         peak_valid_fraction=peak_valid_fraction,
+        second_peak_ratio=second_peak_ratio,
     )
 
 
@@ -815,6 +836,7 @@ def finalize_match(
         "latitude": position["latitude"],
         "longitude": position["longitude"],
         "timing_seconds": timing,
+        **(extra or {}),
     }
 
 
@@ -897,6 +919,7 @@ def process_frame_hybrid(frame_dir: str) -> Dict[str, Any]:
                 "x": dense_result.x,
                 "y": dense_result.y,
                 "peak_valid_fraction": dense_result.peak_valid_fraction,
+                "second_peak_ratio": dense_result.second_peak_ratio,
                 "accepted": dense_result.accepted,
                 "rejection_reason": dense_result.rejection_reason,
                 "processing_seconds": dense_seconds,
@@ -931,7 +954,10 @@ def process_frame_hybrid(frame_dir: str) -> Dict[str, Any]:
             dense_as_match(dense_result, dense_representation),
             "dense_translation",
             timing,
-            {"dense_psr": dense_result.psr},
+            {
+                "dense_psr": dense_result.psr,
+                "dense_second_peak_ratio": dense_result.second_peak_ratio,
+            },
         )
 
     if not should_run_sparse(dense_result):
@@ -951,6 +977,7 @@ def process_frame_hybrid(frame_dir: str) -> Dict[str, Any]:
             "status": "no_match",
             "dense_score": dense_result.score,
             "dense_psr": dense_result.psr,
+            "dense_second_peak_ratio": dense_result.second_peak_ratio,
             "rejection_reason": dense_result.rejection_reason,
             "timing_seconds": timing,
         }
@@ -980,6 +1007,10 @@ def process_frame_hybrid(frame_dir: str) -> Dict[str, Any]:
             sparse_result,
             "sparse_features",
             timing,
+            {
+                "dense_psr": dense_result.psr,
+                "dense_second_peak_ratio": dense_result.second_peak_ratio,
+            },
         )
 
     print(f"  No geometrically accepted {LEARNED_MATCHER} match")
@@ -988,6 +1019,7 @@ def process_frame_hybrid(frame_dir: str) -> Dict[str, Any]:
         "status": "no_match",
         "dense_score": dense_result.score,
         "dense_psr": dense_result.psr,
+        "dense_second_peak_ratio": dense_result.second_peak_ratio,
         "rejection_reason": dense_result.rejection_reason,
         "timing_seconds": timing,
     }
@@ -1063,6 +1095,13 @@ def parse_args() -> argparse.Namespace:
         help=f"Dense PSR threshold (default: {DENSE_MIN_PSR})",
     )
     parser.add_argument(
+        "--dense-max-second-peak",
+        type=float,
+        default=DENSE_MAX_SECOND_PEAK_RATIO,
+        help="Reject dense peaks whose best rival is at least this fraction "
+        f"of the peak; 1.0 disables (default: {DENSE_MAX_SECOND_PEAK_RATIO})",
+    )
+    parser.add_argument(
         "--min-inliers",
         type=int,
         default=MIN_INLIERS,
@@ -1096,10 +1135,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     global DENSE_MIN_SCORE, DENSE_MIN_PSR, MIN_INLIERS, MIN_COVERAGE
     global LEARNED_MATCHER, SPARSE_MAX_DIM
+    global DENSE_MAX_SECOND_PEAK_RATIO
     global SPARSE_TRIGGER_MIN_SCORE, SPARSE_TRIGGER_MIN_PSR
     args = parse_args()
     DENSE_MIN_SCORE = args.dense_min_score
     DENSE_MIN_PSR = args.dense_min_psr
+    DENSE_MAX_SECOND_PEAK_RATIO = args.dense_max_second_peak
     MIN_INLIERS = args.min_inliers
     MIN_COVERAGE = args.min_coverage
     LEARNED_MATCHER = args.matcher
@@ -1135,6 +1176,8 @@ def main() -> None:
         raise ValueError("--dense-min-score must be between 0 and 1")
     if DENSE_MIN_PSR < 0:
         raise ValueError("--dense-min-psr must be non-negative")
+    if not 0.0 < DENSE_MAX_SECOND_PEAK_RATIO <= 1.0:
+        raise ValueError("--dense-max-second-peak must be in (0, 1]")
     if MIN_INLIERS < 4:
         raise ValueError("--min-inliers must be at least 4")
     if not 0.0 <= MIN_COVERAGE <= 1.0:
@@ -1147,6 +1190,7 @@ def main() -> None:
     print("=" * 80)
     print(f"Dense score threshold: {DENSE_MIN_SCORE}")
     print(f"Dense PSR threshold: {DENSE_MIN_PSR}")
+    print(f"Dense max second-peak ratio: {DENSE_MAX_SECOND_PEAK_RATIO}")
     print(
         f"Learned-match thresholds: {MIN_INLIERS} inliers, "
         f"{MIN_COVERAGE:.3f} coverage"

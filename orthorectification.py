@@ -15,6 +15,8 @@ from pyproj import CRS, Transformer
 from rasterio.transform import Affine
 from rasterio.warp import Resampling, reproject
 
+import json
+
 
 # ============================================================
 # CONFIGURATION
@@ -39,8 +41,20 @@ HEADING_COLUMN = "heading_deg"
 # fractional-day time values.
 NUMERIC_TIME_UNIT = "seconds"
 ALTITUDE_OFFSET_TO_AGL_M = 0.0
-PROCESS_EVERY_N_ROWS = 1
 MAX_FRAMES = None
+
+# Video/telemetry synchronisation. The camera pose for video time t is taken
+# from telemetry at (t + TELEMETRY_TIME_OFFSET_S), linearly interpolated
+# between the 1 Hz rows (heading is unwrapped first). A positive value means
+# the telemetry log lags the video. Estimate it with estimate_time_offset.py;
+# the value below came from the second run's satellite matches: 226/295
+# frames agree within 15 m at +2.35 s versus 3/291 at 0 s (the first run gave
+# +2.5 s; both peak in the 2.3-2.6 s range).
+TELEMETRY_TIME_OFFSET_S = 2.35
+
+# Video frames are sampled every FRAME_STEP_S seconds of video time, so the
+# frame rate is no longer tied to the telemetry rate. 0.5 doubles overlap.
+FRAME_STEP_S = 1.0
 SAVE_PREVIEW_FIGURES = False
 MIN_ALTITUDE_AGL_M = 10.0
 MAX_ALTITUDE_AGL_M = 300.0
@@ -50,18 +64,20 @@ MAX_FOOTPRINT_DIMENSION_M = 300.0
 GEOTIFF_GLOB = "/home/hamburger/Documents/localization-pipeline-xautonomy/data/*,*.tif"
 OUTPUT_DIR = "/home/hamburger/Documents/localization-pipeline-xautonomy/ortho_output"
 
-# The stable road in the supplied north-up comparison retains about 10
-# degrees of clockwise lean. Increasing the assumed heading rotates the
-# orthophoto counter-clockwise by that amount.
-HEADING_CORRECTION_DEG = 10.0
+# Constant heading bias (compass/mount misalignment). The former +10 deg
+# value mostly compensated a ~2 s sync lag during a clockwise orbit (~2.5-3
+# deg/s turn rate); the lag is now handled by TELEMETRY_TIME_OFFSET_S.
+# Only set this from estimate_time_offset.py output. Value below: median of
+# 24 DISK-LightGlue rotations from the second run (IQR 0.3..3.2 deg).
+HEADING_CORRECTION_DEG = 2.4
 
-# These move the reconstructed drone footprint relative to the map. Keep them
-# separate from CROP_OFFSET_*, which only changes output framing.
-CAMERA_OFFSET_EAST_M = 0.0
-# Initial correction estimated from the supplied comparison: the same
-# disturbed site is about 70 output pixels apart, approximately 30 metres at
-# the reported common GSD. Replace this with a surveyed offset when possible.
-CAMERA_OFFSET_NORTH_M = 30.0
+# Constant GPS/camera position bias in metres. The former +30 m north value
+# was a time lag measured on one leg of the orbit; a lag moves the footprint
+# along-track, so no fixed north/east value can model it. Only set these from
+# estimate_time_offset.py output (it reports the residual constant bias).
+# Values below: residual bias at the +2.35 s offset from the second run.
+CAMERA_OFFSET_EAST_M = -1.3
+CAMERA_OFFSET_NORTH_M = 1.3
 
 # Camera calibration at 1920 x 1440.
 CALIB_W, CALIB_H = 1920, 1440
@@ -82,12 +98,24 @@ R_CAM_FROM_BODY = np.array(
 # Output framing. A value above 1 adds map context around the drone footprint.
 # Positive offsets move the geographic crop north/east without changing pose.
 CONTEXT_SCALE = 1.20
-CROP_OFFSET_EAST_M = 10.0
-CROP_OFFSET_NORTH_M = 10.0
+CROP_OFFSET_EAST_M = 0.0
+CROP_OFFSET_NORTH_M = 0.0
 FOOTPRINT_MARGIN_M = 2.0
 MATCH_MASK_EROSION_PX = 16
-SATELLITE_SEARCH_EXTENT_M = 300.0
 SATELLITE_GSD_M = 0.37
+
+# Satellite search window = projected footprint box + this margin on every
+# side. It bounds how far the matcher may move a frame from its telemetry
+# prior. The old fixed 300 m window allowed ~+-90 m shifts, and many wrong
+# matches sat at its edges on repetitive crop rows. Raise it only if the
+# telemetry prior is genuinely worse than this.
+SEARCH_MARGIN_M = 50.0
+
+# Ground cells seen more than this angle from vertical are discarded. Oblique
+# far-field pixels are stretched, sensitive to height and attitude errors, and
+# in steep banks include the horizon. 55 deg keeps a full nadir frame (half
+# diagonal FOV ~51 deg for this lens).
+MAX_VIEW_ANGLE_DEG = 55.0
 
 
 @dataclass(frozen=True)
@@ -229,6 +257,57 @@ def load_video_telemetry(excel_path, sheet_name=None):
     if not records:
         raise ValueError(f"No telemetry rows found in {excel_path}")
     return sorted(records, key=lambda record: record.timestamp_s)
+
+
+class TelemetryInterpolator:
+    """Linearly interpolate pose between telemetry rows at any time.
+
+    Heading is unwrapped before interpolation so 359 -> 1 deg passes through
+    0 deg rather than 180 deg. Times outside the log return None.
+    """
+
+    def __init__(self, records):
+        if len(records) < 2:
+            raise ValueError("At least two telemetry rows are needed")
+        self.records = records
+        self.times = np.array([r.timestamp_s for r in records], dtype=np.float64)
+        if np.any(np.diff(self.times) <= 0):
+            raise ValueError("Telemetry timestamps must be strictly increasing")
+        self.latitude = np.array([r.latitude for r in records])
+        self.longitude = np.array([r.longitude for r in records])
+        self.altitude = np.array([r.altitude_agl_m for r in records])
+        self.roll = np.array([r.roll_deg for r in records])
+        self.pitch = np.array([r.pitch_deg for r in records])
+        self.heading = np.degrees(
+            np.unwrap(np.radians([r.heading_deg for r in records]))
+        )
+
+    @property
+    def start(self):
+        return float(self.times[0])
+
+    @property
+    def end(self):
+        return float(self.times[-1])
+
+    def __call__(self, time_s):
+        if not (self.times[0] <= time_s <= self.times[-1]):
+            return None
+        nearest = int(np.argmin(np.abs(self.times - time_s)))
+
+        def at(values):
+            return float(np.interp(time_s, self.times, values))
+
+        return FrameTelemetry(
+            timestamp_s=float(time_s),
+            latitude=at(self.latitude),
+            longitude=at(self.longitude),
+            altitude_agl_m=at(self.altitude),
+            roll_deg=at(self.roll),
+            pitch_deg=at(self.pitch),
+            heading_deg=at(self.heading) % 360.0,
+            excel_row=self.records[nearest].excel_row,
+        )
 
 
 def discover_map_tiles(path_pattern):
@@ -399,6 +478,7 @@ def orthorectify_grid_projection(
     cx,
     cy,
     grid,
+    max_view_angle_deg=None,
 ):
     """Back-project each ground-grid cell into the source image."""
     image_h, image_w = image.shape[:2]
@@ -411,6 +491,15 @@ def orthorectify_grid_projection(
     points_cam = (points_ned - camera_ned) @ r_cam_from_ned.T
     x, y, z = points_cam.T
     visible = z > 1e-6
+    if max_view_angle_deg is not None:
+        # Horizontal range from the nadir point versus height: discard cells
+        # viewed too obliquely (stretched, error-prone, near the horizon).
+        horizontal = np.hypot(
+            points_ned[:, 0] - drone_northing, points_ned[:, 1] - drone_easting
+        )
+        visible &= horizontal <= altitude_agl_m * np.tan(
+            np.radians(max_view_angle_deg)
+        )
     safe_z = np.where(visible, z, 1.0)
     u = fx * x / safe_z + cx
     v = fy * y / safe_z + cy
@@ -808,20 +897,27 @@ def process_frame(
             cx,
             cy,
             grid,
+            max_view_angle_deg=MAX_VIEW_ANGLE_DEG,
         )
+        if not np.any(drone_mask):
+            raise ValueError(
+                "No ground pixels within MAX_VIEW_ANGLE_DEG of vertical"
+            )
         satellite, satellite_mask = mosaic_satellite_to_grid(
             sources, metric_crs, grid
         )
-        search_half_extent = SATELLITE_SEARCH_EXTENT_M / 2.0
+        # Search window = footprint box plus a fixed margin, centred on the
+        # same footprint box as the drone query. The matcher can therefore
+        # move a frame at most ~SEARCH_MARGIN_M from its telemetry prior.
         search_grid = GroundGrid(
-            center[1] - search_half_extent,
-            center[0] - search_half_extent,
-            center[1] + search_half_extent,
-            center[0] + search_half_extent,
+            east.min() - SEARCH_MARGIN_M,
+            north.min() - SEARCH_MARGIN_M,
+            east.max() + SEARCH_MARGIN_M,
+            north.max() + SEARCH_MARGIN_M,
             gsd_m,
         )
         print(
-            f"Satellite search: {SATELLITE_SEARCH_EXTENT_M:.0f} m, "
+            f"Satellite search: footprint + {SEARCH_MARGIN_M:.0f} m margin, "
             f"{search_grid.width} x {search_grid.height} pixels"
         )
         satellite_search, satellite_search_mask = (
@@ -846,8 +942,8 @@ def process_frame(
     (
         drone_query,
         drone_query_mask,
-        _,
-        _,
+        drone_query_row_offset,
+        drone_query_col_offset,
     ) = prepare_single_matching_image(drone_ortho, drone_mask, crop=True)
     (
         satellite_search_gray,
@@ -937,6 +1033,37 @@ def process_frame(
         metric_crs,
         grid,
     )
+    metadata = {
+        "crs": metric_crs.to_string(),
+        "gsd_m": grid.gsd_m,
+        "ortho_width": grid.width,
+        "ortho_height": grid.height,
+        "query_crop_row_offset": int(drone_query_row_offset),
+        "query_crop_col_offset": int(drone_query_col_offset),
+        "query_width": int(drone_query.shape[1]),
+        "query_height": int(drone_query.shape[0]),
+        "pose": {
+            "telemetry_time_s": telemetry.timestamp_s,
+            "latitude": telemetry.latitude,
+            "longitude": telemetry.longitude,
+            "altitude_agl_m": telemetry.altitude_agl_m,
+            "roll_deg": telemetry.roll_deg,
+            "pitch_deg": telemetry.pitch_deg,
+            "heading_deg": telemetry.heading_deg,
+            "heading_correction_deg": HEADING_CORRECTION_DEG,
+            "camera_offset_east_m": CAMERA_OFFSET_EAST_M,
+            "camera_offset_north_m": CAMERA_OFFSET_NORTH_M,
+        },
+        "search_margin_m": SEARCH_MARGIN_M,
+        "max_view_angle_deg": MAX_VIEW_ANGLE_DEG,
+    }
+
+    with open(
+        os.path.join(output_dir, "orthorectification_metadata.json"),
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(metadata, f, indent=4)
 
     result = {
         "quadrant": Path(selected_path).name,
@@ -988,21 +1115,36 @@ def process_frame(
     return result
 
 
-def select_unique_video_frames(records, fps):
-    """Map telemetry rows to unique video frames, keeping the closest row."""
-    selected = {}
-    for record in records[::PROCESS_EVERY_N_ROWS]:
-        frame_index = int(round(record.timestamp_s * fps))
-        frame_time = frame_index / fps
-        previous = selected.get(frame_index)
-        if previous is None or abs(record.timestamp_s - frame_time) < abs(
-            previous.timestamp_s - frame_time
-        ):
-            selected[frame_index] = record
-    ordered = sorted(selected.items())
+def select_video_frames(interpolator, fps, frame_count):
+    """Sample video frames every FRAME_STEP_S and interpolate their pose.
+
+    Returns (frame_index, video_time_s, telemetry) tuples. The telemetry is
+    evaluated at the frame's exact video time plus TELEMETRY_TIME_OFFSET_S;
+    frames whose pose time falls outside the log are skipped.
+    """
+    if FRAME_STEP_S <= 0:
+        raise ValueError("FRAME_STEP_S must be positive")
+    video_end = (frame_count - 1) / fps
+    first = max(0.0, interpolator.start - TELEMETRY_TIME_OFFSET_S)
+    last = min(video_end, interpolator.end - TELEMETRY_TIME_OFFSET_S)
+    selected = []
+    seen = set()
+    # Align samples to whole multiples of FRAME_STEP_S for stable names.
+    step_index = int(np.ceil(first / FRAME_STEP_S - 1e-9))
+    while step_index * FRAME_STEP_S <= last + 1e-9:
+        frame_index = int(round(step_index * FRAME_STEP_S * fps))
+        step_index += 1
+        if frame_index in seen or not 0 <= frame_index < frame_count:
+            continue
+        video_time = frame_index / fps
+        telemetry = interpolator(video_time + TELEMETRY_TIME_OFFSET_S)
+        if telemetry is None:
+            continue
+        seen.add(frame_index)
+        selected.append((frame_index, video_time, telemetry))
     if MAX_FRAMES is not None:
-        ordered = ordered[:MAX_FRAMES]
-    return ordered
+        selected = selected[:MAX_FRAMES]
+    return selected
 
 
 def write_processing_manifest(rows):
@@ -1010,6 +1152,7 @@ def write_processing_manifest(rows):
     fieldnames = [
         "frame_index",
         "video_time_s",
+        "telemetry_time_s",
         "excel_row",
         "latitude",
         "longitude",
@@ -1031,12 +1174,11 @@ def write_processing_manifest(rows):
 
 
 def main():
-    if PROCESS_EVERY_N_ROWS < 1:
-        raise ValueError("PROCESS_EVERY_N_ROWS must be at least 1")
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     telemetry_records = load_video_telemetry(
         TELEMETRY_EXCEL_PATH, TELEMETRY_SHEET
     )
+    interpolator = TelemetryInterpolator(telemetry_records)
     map_paths = discover_map_tiles(GEOTIFF_GLOB)
 
     capture = cv2.VideoCapture(VIDEO_PATH)
@@ -1048,10 +1190,11 @@ def main():
         capture.release()
         raise ValueError(f"Video has invalid FPS: {fps}")
 
-    frame_records = select_unique_video_frames(telemetry_records, fps)
+    frame_records = select_video_frames(interpolator, fps, frame_count)
     print(
         f"Video: {fps:.3f} FPS, {frame_count} frames; "
-        f"processing {len(frame_records)} timestamped frames"
+        f"processing {len(frame_records)} frames every {FRAME_STEP_S:g} s "
+        f"(telemetry offset {TELEMETRY_TIME_OFFSET_S:+.2f} s)"
     )
     manifest = []
 
@@ -1059,10 +1202,13 @@ def main():
         sources_by_path = {
             path: stack.enter_context(rasterio.open(path)) for path in map_paths
         }
-        for sequence, (frame_index, telemetry) in enumerate(frame_records):
+        for sequence, (frame_index, video_time, telemetry) in enumerate(
+            frame_records
+        ):
             row = {
                 "frame_index": frame_index,
-                "video_time_s": telemetry.timestamp_s,
+                "video_time_s": video_time,
+                "telemetry_time_s": telemetry.timestamp_s,
                 "excel_row": telemetry.excel_row,
                 "latitude": telemetry.latitude,
                 "longitude": telemetry.longitude,
@@ -1091,7 +1237,9 @@ def main():
                 manifest.append(row)
                 continue
 
-            timestamp_ms = int(round(telemetry.timestamp_s * 1000.0))
+            # Folder names carry VIDEO time; later stages parse it to order
+            # frames and check temporal consistency.
+            timestamp_ms = int(round(video_time * 1000.0))
             frame_dir = os.path.join(
                 OUTPUT_DIR,
                 f"frame_{frame_index:06d}_t{timestamp_ms:010d}ms",
